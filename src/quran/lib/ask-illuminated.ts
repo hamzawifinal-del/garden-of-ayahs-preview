@@ -6,6 +6,7 @@ import { quranFacts } from "./quran-facts";
 import { mirrorsOf } from "./mirror";
 import { pickTafsir } from "./tafsir-online";
 import { asksAboutDeath, DEATH_WORDS, hasAnswerCue, understandQuestion, type QuestionKind } from "./illuminated-question";
+import { answerFromBank, correctSpelling, loadBank } from "./qa-bank";
 import { findHistoryPassages, loadHistoryChapters, readHistoryChapter, type HistoryBook, type HistoryChapter, HISTORY_BOOKS } from "./history-books";
 export type CorpusEntry = { id: string; label: string; text: string };
 
@@ -42,7 +43,7 @@ export function normalizeArabic(input: string): string {
 }
 
 /** Removes attached particles and common endings: "وبالصابرين" -> "صابر". */
-function stem(token: string): string {
+export function stem(token: string): string {
   let t = token;
   if (t.length >= 5 && /^[وف]/.test(t)) t = t.slice(1);
   if (t.length >= 5 && /^(بال|كال|فال|لل)/.test(t)) t = t.slice(t.startsWith("لل") ? 2 : 3);
@@ -53,7 +54,7 @@ function stem(token: string): string {
 }
 
 /** Stemmed words separated and surrounded by spaces, so a whole word or a word start can be matched. */
-function wordsOf(norm: string): string {
+export function wordsOf(norm: string): string {
   return ` ${norm.split(" ").map(stem).join(" ")} `;
 }
 
@@ -774,14 +775,53 @@ const VERSES_IN_ANSWER = 4;
 /** Verses whose books are opened online; the rest are answered from the app's own tafsir. */
 const VERSES_WITH_BOOKS = 3;
 
+const RULING_NOTE = "> هذه نقول من المراجع وليست فتوى شخصية؛ فاعرض مسألتك بعينها على أهل العلم.";
+/** Puts a note at the end of the answer's first part, which is the part shown open. */
+const withNote = (answer: string, note: string) => {
+  const next = answer.indexOf("\n### ", 4);
+  return note ? (next === -1 ? `${answer}\n\n${note}` : `${answer.slice(0, next).trimEnd()}\n\n${note}\n${answer.slice(next)}`) : answer;
+};
+
+/**
+ * Answers a question: first what the question-and-answer books say about it, then the
+ * Quran, tafsir, hadith and history books. A word typed with a slip is read as intended.
+ */
 export async function askIlluminated(question: string, language: AppLanguage = questionLanguage(question)): Promise<IlluminatedAnswer> {
-  const trimmed = question.trim();
-  if (trimmed.length < 3) {
+  const typed = question.trim();
+  if (typed.length < 3) {
     return { ok: false, error: "اكتب سؤالًا من ثلاثة أحرف على الأقل." };
   }
   // Counts of the Quran itself (verses, letters, surahs...) are facts no verse states: answer them directly.
-  const fact = quranFacts(trimmed);
+  const fact = quranFacts(typed);
   if (fact) return { ok: true, answer: fact, references: [] };
+  if (language !== "ar") return askReferences(typed, language);
+  const bank = await loadBank().catch(() => null);
+  let asked = typed;
+  if (bank) {
+    const index = await loadIndex().catch(() => null);
+    const inTexts = (word: string) => !!index && [...index.quran, ...index.bundled].some((item) => (item.words ?? "").includes(` ${stem(word)} `));
+    asked = correctSpelling(typed, bank, inTexts);
+    const corrected = asked !== typed ? quranFacts(asked) : null;
+    if (corrected) return { ok: true, answer: corrected, references: [] };
+  }
+  const note = asked !== typed ? `> قرأتُ سؤالك هكذا: «${asked}».` : "";
+  const { kind } = understandQuestion(normalizeArabic(asked));
+  const [fromBank, fromBooks] = await Promise.all([
+    bank ? answerFromBank(asked, bank.entries, kind).catch(() => null) : null,
+    askReferences(asked, language),
+  ]);
+  if (!fromBank) return fromBooks.ok ? { ...fromBooks, answer: withNote(fromBooks.answer, note) } : fromBooks;
+  const parts: string[] = [];
+  if (fromBank.direct) parts.push(withNote(`### خلاصة الجواب\n\n**الجواب المباشر:**\n\n${fromBank.direct}`, note));
+  if (fromBooks.ok) parts.push(fromBank.direct ? fromBooks.answer.replace("### خلاصة الجواب", "### من القرآن والسنة وكتب أهل العلم") : withNote(fromBooks.answer, note));
+  if (fromBank.related) parts.push(`### ${parts.length ? "من كتب الأسئلة والأجوبة" : "خلاصة الجواب"}\n\n${fromBank.related}${parts.length ? "" : note ? `\n\n${note}` : ""}`);
+  if (kind === "ruling" && !parts.some((part) => part.includes(RULING_NOTE))) parts.push(RULING_NOTE);
+  return { ok: true, answer: parts.join("\n\n"), references: [...fromBank.references, ...(fromBooks.ok ? fromBooks.references : [])], ...(fromBooks.ok && fromBooks.offline ? { offline: true } : {}) };
+}
+
+/** The Quran, tafsir, hadith and history books' answer to a question. */
+async function askReferences(question: string, language: AppLanguage): Promise<IlluminatedAnswer> {
+  const trimmed = question.trim();
   try {
     const { kind } = understandQuestion(normalizeArabic(trimmed));
     const openHistory = language === "ar" && HISTORY_KINDS.includes(kind);

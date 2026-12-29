@@ -112,7 +112,7 @@ export default function Home() {
           style={{ backgroundImage: `url(${homeBackground})` }}
           aria-hidden="true"
         />
-        <nav className={`home-button-stack ${language === "ar" ? "home-button-stack--clean-art" : ""}`} aria-label={t("أقسام التطبيق")}>
+        <nav className="home-button-stack" aria-label={t("أقسام التطبيق")}>
           <Link href="/quran-english" className="home-image-button" data-testid="link-quran-english" aria-label="The Holy Quran in English">{language !== "ar" ? <span className="home-text-button"><BookOpen className="size-6 shrink-0 text-accent"/><span className="font-semibold text-primary">{LANGUAGE_INFO[language].quranTitle}</span></span> : <img src={buttonAsset("quran-english-new")} alt="The Holy Quran in English — Complete and written out" draggable={false} />}</Link>
               <Link
                 href="/illuminated-book"
