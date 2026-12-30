@@ -5,7 +5,14 @@ Usage: python3 scripts/build-qa-bank.py <folder>
 The folder holds:
   quran/*.txt   question banks ("س1: … / ج1: …" or "121. س: … / ج: …") and the Quran information sheet
   fiqh/NN.txt   the seven parts of «الأسئلة والأجوبة الفقهية» (catdoc -d utf-8 -w NN.doc)
-  fiqh/shamila.txt  `pdftotext -layout` of the first part of the fiqh question bank (a table)
+  books/shamila.txt  the first part of the fiqh question bank ("N. السؤال: … / الإجابة: …")
+  books/ten.txt      «موسوعة المسابقات» ("س N : … / ج N : …" under subject headings)
+  books/kuwait.txt   part one of the Kuwaiti fiqh encyclopedia (machine-read prose, footnotes under a rule)
+  books/history.txt  the history encyclopedia, tesseract pages separated by form feeds;
+  books/history-digits.txt  another reading of it whose numbers came out better
+
+Prose books become passages under their headings, found by the heading and by the passage's
+telling words ("k" in the index). Quoted verses are replaced by the bundled Quran text.
 
 Output (public/data/qa): index.json holds every question with its source and chapter, and
 a-<n>.json files hold the answers, so the app searches the small list and opens one answers file.
@@ -28,6 +35,9 @@ SOURCES = [
     ("quran-info", "الموسوعة الشاملة في معلومات وعلوم القرآن الكريم"),
     ("fiqh-qa", "الموسوعة الشاملة في الفقه والشريعة الإسلامية"),
     ("salman", "الأسئلة والأجوبة الفقهية المقرونة بالأدلة الشرعية — عبد العزيز السلمان"),
+    ("contest", "موسوعة المسابقات: عشرة آلاف سؤال وجواب"),
+    ("kuwait", "الموسوعة الفقهية الكويتية — الجزء الأول (نص مقروء آليًا)"),
+    ("history", "الموسوعة الميسرة في التاريخ الإسلامي — تقديم د. راغب السرجاني (نص مقروء آليًا، تُراجع أرقامه)"),
 ]
 items = []  # (source index, section, question, answer)
 
@@ -147,52 +157,384 @@ def parse_salman(path, source, part):
         elif question is not None: question += " " + line.strip()
     flush()
 
-def parse_table(path, source, vocabulary):
-    """pdftotext keeps the table's columns left to right: answer, question, number."""
-    def fix_word(word):
-        # The "لا" / "لأ" ligatures come out reversed ("ال" / "أل"); keep the spelling the other books use most.
-        word = word.replace("هللا", "الله").replace("هلل", "لله").replace("اإل", "الإ").replace("األ", "الأ").replace("اآل", "الآ")
-        word = re.sub("^([وفبكل]?)اال", r"\1الا", word)
-        spots = [m.start() for m in re.finditer("[اأإآ]ل", word)]
-        best, best_count = word, vocabulary.get(normalize(word), 0)
-        for mask in range(1, 1 << len(spots)):
-            chars = list(word)
-            for bit, at in enumerate(spots):
-                if mask >> bit & 1: chars[at], chars[at + 1] = "ل", chars[at]
-            candidate = "".join(chars)
-            count = vocabulary.get(normalize(candidate), 0)
-            if count > best_count: best, best_count = candidate, count
-        if not best_count:
-            # Unknown either way: inside a word (not the article at its start) it is the ligature.
-            best = re.sub("(?<=[\u0621-\u064A]{3})ال(?=[\u0621-\u064A])", "لا", word)
-        return best
-    def fix(text):
-        text = MARKS.sub("", text)
-        text = " ".join(re.sub(r"[\u0621-\u064A]+", lambda m: fix_word(m.group(0)), w) for w in text.split())
-        return re.sub(r"\s+([،؛:.])(?=\S)", r"\1 ", re.sub(r"\s+([،؛:.])(?=\s|$)", r"\1", text)).replace("« :", ": «").replace("«:", ": «")
-    section, rows, current = "", [], None
-    for raw in open(path, encoding="utf-8").read().split("\n"):
-        line = re.sub("[\u202a-\u202e\u200e\u200f]", "", raw).replace("\f", "")
-        if not line.strip() or "Page " in line or "السؤال" in line and "اإلجابة" in line: continue
-        segments = [(m.start(), m.group(0).strip()) for m in re.finditer(r"\S(?:.*?\S)??(?=\s{2,}|$)", line)]
-        if len(segments) == 1 and re.match(r"^الباب \S+\s*:", segments[0][1]) and len(segments[0][1]) < 90:
-            section, current = section_title(fix(segments[0][1])), None
-            continue
-        number = segments[-1][1] if re.fullmatch(r"\d{1,3}", segments[-1][1]) else None
-        if number:
-            current = {"q": "", "a": ""}; rows.append((section, current)); segments = segments[:-1]
-        if current is None: continue
-        for at, text in segments:
-            key = "q" if (number and (at, text) == segments[-1]) or (not number and at >= QUESTION_COLUMN) else "a"
-            current[key] += " " + text
-    for section, row in rows:
-        q, a = fix(row["q"]), fix(row["a"])
-        # A row the table did not come out of whole (columns mixed, letters torn apart) is left out.
-        torn = re.search(r"(?:^| )[\u0621-\u0647\u0649\u064A](?: |$)", f"{q} {a}".replace(" و ", " "))
-        if q and a and q.endswith("؟") and not torn: items.append((source, section, q, a))
+PROSE = (5, 6)   # books of running text, cut into passages
+FIQH = [2, 3, 5]  # sources that give rulings
+PASSAGE = 1800
+PAGE = re.compile(r"^=====\s*صفحة\s*\d+\s*=====\s*$")
+INDIC = str.maketrans("0123456789۰۱۲۳۴۵۶۷۸۹", "٠١٢٣٤٥٦٧٨٩٠١٢٣٤٥٦٧٨٩")
 
-# Where the question column begins on a line that continues a row.
-QUESTION_COLUMN = 100
+def parse_numbered(path, source):
+    section, question = "", None
+    for line in open(path, encoding="utf-8-sig").read().split("\n"):
+        text = line.strip()
+        q = re.match(r"^\d+\.\s*السؤال\s*:\s*(.+)$", text)
+        if q: question = q.group(1)
+        elif text.startswith("الإجابة:") and question:
+            items.append((source, section, question, text[8:].strip())); question = None
+        elif re.match(r"^الباب \S+\s*:", text) and text.count("الباب") == 1: section = section_title(text)
+
+def parse_contest(path, source):
+    section, question, answer, last = "", None, None, ""
+    def flush():
+        nonlocal question, answer
+        if question and answer: items.append((source, section, " ".join(question.split()), "\n".join(answer).strip()))
+        question = answer = None
+    for line in open(path, encoding="utf-8-sig").read().split("\n"):
+        text = line.strip().replace("?", "؟")
+        if not text or PAGE.match(text) or text == "[صفحة بلا نص]" or re.fullmatch(r"\(\S{1,3}\)", text): continue
+        if re.sub("ـ", "", text) == "الفهرس" and len(items) > 5000: break
+        q = re.match(r"^س\s*([٠-٩0-9]+)\s*[:.]\s*(.*)$", text)
+        a = re.match(r"^ج\s*([٠-٩0-9]+)\s*[:.]\s*(.*)$", text)
+        if q:
+            if q.group(1) in ("١", "1") and last and not re.match(r"^[سج]\s*[٠-٩0-9]", last):
+                if answer and answer[-1] == last: answer.pop()
+                flush(); section = re.sub("ـ", "", last).strip(" ؟")
+            flush(); question = q.group(2)
+        elif a and question is not None and answer is None: answer = [a.group(2)]
+        elif answer is not None: answer.append(text)
+        elif question is not None: question += " " + text
+        last = text
+    flush()
+
+def passages(source, section, title, paragraphs):
+    """Cuts the paragraphs under one heading into passages of readable length."""
+    part = []
+    for paragraph in paragraphs + [None]:
+        if paragraph is None or (part and sum(map(len, part)) + len(paragraph) > PASSAGE):
+            body = "\n\n".join(part).strip()
+            if len(body) > 120: items.append((source, section, title or section, body))
+            part = []
+        if paragraph: part.append(paragraph)
+
+def parse_kuwait(path, source):
+    lines = [l.strip() for l in open(path, encoding="utf-8-sig").read().split("\n")]
+    term, title, paragraphs, footnotes, started = "مقدمة", "", [], False, False
+    def cut(new_title):
+        nonlocal title, paragraphs
+        passages(source, term, title, paragraphs); title, paragraphs = new_title, []
+    for at, text in enumerate(lines):
+        if PAGE.match(text):
+            footnotes = False; started = started or "صفحة 5 " in text
+            continue
+        if re.match(r"^تراجم الفقهاء", text) and at > 9000: break
+        if re.fullmatch(r"[ـ_\-]{5,}", text): footnotes = True
+        if footnotes or not started or not text or text == "[صفحة بلا نص]" or "|" in text: continue
+        text = re.sub(r"\s*\(\s*[٠-٩]{1,2}\s*\)", "", text)
+        ahead = [l for l in lines[at + 1:at + 8] if l][:3]
+        if len(text) <= 25 and re.fullmatch(r"[\u0621-\u064A\u064B-\u0652 ]+", text) and any(l.startswith("التعريف") for l in ahead):
+            cut(""); term = text
+        elif len(text) <= 70 and text.endswith(":") and not re.match(r"^[٠-٩\d]", text):
+            head = text.strip(" :")
+            cut(f"{term} — {head}" if term != "مقدمة" else head)
+        elif paragraphs and not re.search(r"[.:؟!»)]$", paragraphs[-1]): paragraphs[-1] += " " + text
+        else: paragraphs.append(text)
+    cut("")
+
+def better_numbers(pages, other):
+    """Takes the numbers of a line from the other reading of the book when the two lines are the same line."""
+    plain = lambda line: set(w for w in normalize(re.sub(r"[0-9٠-٩۰-۹]", " ", line)).split(" ") if len(w) > 2)
+    theirs = [(plain(l), [g.translate(INDIC) for g in re.findall(r"[0-9٠-٩۰-۹]+", l)]) for l in other.split("\n") if l.strip()]
+    group = re.compile(r"[\u200e\u200f]*[0-9٠-٩/“”\"؟]*[0-9٠-٩][0-9٠-٩/“”\"؟]*[\u200e\u200f]*")
+    at = 0
+    for page in pages:
+        for i, line in enumerate(page):
+            mine = plain(line)
+            if len(mine) < 4: continue
+            best, where = 0.0, -1
+            for j in range(max(0, at - 5), min(len(theirs), at + 120)):
+                words = theirs[j][0]
+                score = len(mine & words) / max(1, len(mine | words))
+                if score > best: best, where = score, j
+            if best < 0.5: continue
+            at = where + 1
+            found, numbers = group.findall(line), theirs[where][1]
+            if found and len(found) == len(numbers) and all(1 <= len(n) <= 4 and not (len(n) > 1 and n[0] == "٠") for n in numbers):
+                fresh = iter(numbers)
+                page[i] = group.sub(lambda m: next(fresh), line)
+    return pages
+
+def parse_history(path, digits_path, source):
+    clean = lambda l: re.sub(r"\s+", " ", re.sub(r"[\u200e\u200f_*\"“”|A-Za-z]", " ", l)).replace("»", "،").strip()
+    pages = [[l for l in page.split("\n") if l.strip()] for page in open(path, encoding="utf-8").read().split("\f")]
+    pages = better_numbers(pages, open(digits_path, encoding="utf-8").read())
+    section, title, paragraphs = "", "", []
+    for number, page in enumerate(pages):
+        if number < 12 or not page: continue
+        header = re.sub(r"[^\u0621-\u064A ]", " ", page[0]).strip()
+        header = " ".join(header.split())
+        if header.startswith("الفهرس") and number > 900: break
+        body = page[1:] if len(header) < 45 else page
+        if len(header) < 45 and len(header) > 5 and "الموسوعة" not in header and header != section:
+            passages(source, section, title, paragraphs); section, title, paragraphs = header, "", []
+        for i, raw in enumerate(body):
+            text = clean(raw).translate(INDIC)
+            if len(re.findall(r"[\u0621-\u064A]", text)) < max(3, len(text) * 0.6): continue
+            ended = not paragraphs or re.search(r"[.!؟:]$", paragraphs[-1])
+            if ended and len(text) <= 48 and 2 <= len(text.split()) <= 8 and not re.search(r"[.،؛!؟]$", text) and i + 1 < len(body):
+                passages(source, section, title, paragraphs); title, paragraphs = text.strip(" :"), []
+            elif ended: paragraphs.append(text)
+            else: paragraphs[-1] += " " + text
+    passages(source, section, title, paragraphs)
+
+# ---- quoted verses: a machine-read verse is replaced by the Quran's own text ----
+def skeleton(word): return re.sub("[اوي]", "", normalize(word))
+VERSES, WHERE = [], collections.defaultdict(set)
+SURAH_NAMES = [MARKS.sub("", s["name"]).replace("سورة ", "").replace("ٱ", "ا") for s in json.load(open("public/data/quran/surahs.json", encoding="utf-8"))["data"]]
+for surah in range(1, 115):
+    for ayah in json.load(open(f"public/data/quran/quran-uthmani/{surah}.json", encoding="utf-8"))["data"]["ayahs"]:
+        text = ayah["text"]
+        if ayah["numberInSurah"] == 1 and surah not in (1, 9): text = text.replace("بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ ", "", 1)
+        tokens = text.split(" ")
+        VERSES.append((surah, ayah["numberInSurah"], tokens, [skeleton(t) for t in tokens]))
+        for word in set(VERSES[-1][3]):
+            if len(word) > 1: WHERE[word].add(len(VERSES) - 1)
+
+def find_verse(span):
+    import math
+    words = [w for w in (skeleton(t) for t in span.split()) if len(w) > 1]
+    if len(words) < 3: return None
+    votes = collections.Counter()
+    for word in set(words):
+        hits = WHERE.get(word, ())
+        for v in hits: votes[v] += math.log(len(VERSES) / len(hits))
+    if not votes: return None
+    first = last = votes.most_common(1)[0][0]
+    covered = lambda a, b: set(w for v in range(a, b + 1) for w in VERSES[v][3])
+    missing = lambda a, b: [w for w in words if w not in covered(a, b)]
+    for _ in range(6):
+        left = missing(first, last)
+        if not left: break
+        grown = False
+        for a, b in ((first, last + 1), (first - 1, last)):
+            if 0 <= a and b < len(VERSES) and VERSES[a][0] == VERSES[b][0] and len(left) - len(missing(a, b)) >= min(2, len(left)):
+                first, last, grown = a, b, True; break
+        if not grown: break
+    if 1 - len(missing(first, last)) / len(words) < 0.6: return None
+    tokens = [t for v in range(first, last + 1) for t in VERSES[v][2]]
+    bones = [b for v in range(first, last + 1) for b in VERSES[v][3]]
+    start = next((i for i, b in enumerate(bones) if b in words[:3]), 0)
+    end = next((i for i in range(len(bones) - 1, -1, -1) if bones[i] in words[-3:]), len(bones) - 1)
+    if not 0.6 * len(words) <= end - start + 1 <= 1.6 * len(words) + 2: start, end = 0, len(tokens) - 1
+    ayahs = str(VERSES[first][1]) if first == last else f"{VERSES[first][1]}-{VERSES[last][1]}"
+    return " ".join(tokens[start:end + 1]), f"[{SURAH_NAMES[VERSES[first][0] - 1]}: {ayahs}]"
+
+QUOTE = re.compile(r"([«﴿])([^«»﴿﴾\n]{8,900})([»﴾])(\s*[\[(])?")
+def repair_verses(text):
+    def fix(m):
+        span = m.group(2)
+        marks, letters = len(MARKS.findall(span)), len(re.findall(r"[\u0621-\u064A]", span))
+        if m.group(1) == "«" and marks < 0.3 * max(1, letters): return m.group(0)
+        found = find_verse(span)
+        if not found: return m.group(1) + MARKS.sub("", span) + m.group(3) + (m.group(4) or "")
+        return f"﴿{found[0]}﴾" + (m.group(4) if m.group(4) else f" {found[1]}")
+    return QUOTE.sub(fix, text)
+
+def keywords(entries, most=40):
+    """The telling words of each prose passage, so a question finds it by more than its heading."""
+    import math
+    bags = {i: collections.Counter(w for w in normalize(a).split(" ") if len(w) > 2 and not re.search(r"\d", w)) for i, (s, _, _, a) in enumerate(entries) if s in PROSE}
+    spread = collections.Counter(w for bag in bags.values() for w in bag)
+    out = []
+    for i in range(len(entries)):
+        bag = bags.get(i)
+        if not bag: out.append(""); continue
+        ranked = sorted((w for w in bag if spread[w] > 1 and spread[w] < 0.08 * len(bags)), key=lambda w: -bag[w] * math.log(len(bags) / spread[w]))
+        out.append(" ".join(ranked[:most]))
+    return out
+
+# ---- read everything ----
+parse_numbered(f"{SRC}/books/shamila.txt", 2)
+if glob.glob(f"{SRC}/quran/*.txt"):
+
+else:
+    # Without the first collections' files, their entries are kept as the built bank holds them.
+    import difflib
+    built = json.load(open(f"{OUT}/index.json", encoding="utf-8"))
+    answers = {}
+    fresh = [normalize(q) for _, _, q, _ in items]
+    for q, (source, section, chunk, at) in zip(built["q"], built["m"]):
+        if source > 3: continue
+        if source == 2 and difflib.get_close_matches(normalize(q), fresh, 1, 0.8): continue
+        if chunk not in answers: answers[chunk] = json.load(open(f"{OUT}/a-{chunk}.json", encoding="utf-8"))
+        items.append((source, built["t"][section], q, answers[chunk][at]))
+parse_numbered(path, source):
+    section, question = "", None
+    for line in open(path, encoding="utf-8-sig").read().split("\n"):
+        text = line.strip()
+        q = re.match(r"^\d+\.\s*السؤال\s*:\s*(.+)$", text)
+        if q: question = q.group(1)
+        elif text.startswith("الإجابة:") and question:
+            items.append((source, section, question, text[8:].strip())); question = None
+        elif re.match(r"^الباب \S+\s*:", text) and text.count("الباب") == 1: section = section_title(text)
+
+def parse_contest(path, source):
+    section, question, answer, last = "", None, None, ""
+    def flush():
+        nonlocal question, answer
+        if question and answer: items.append((source, section, " ".join(question.split()), "\n".join(answer).strip()))
+        question = answer = None
+    for line in open(path, encoding="utf-8-sig").read().split("\n"):
+        text = line.strip().replace("?", "؟")
+        if not text or PAGE.match(text) or text == "[صفحة بلا نص]" or re.fullmatch(r"\(\S{1,3}\)", text): continue
+        if re.sub("ـ", "", text) == "الفهرس" and len(items) > 5000: break
+        q = re.match(r"^س\s*([٠-٩0-9]+)\s*[:.]\s*(.*)$", text)
+        a = re.match(r"^ج\s*([٠-٩0-9]+)\s*[:.]\s*(.*)$", text)
+        if q:
+            if q.group(1) in ("١", "1") and last and not re.match(r"^[سج]\s*[٠-٩0-9]", last):
+                if answer and answer[-1] == last: answer.pop()
+                flush(); section = re.sub("ـ", "", last).strip(" ؟")
+            flush(); question = q.group(2)
+        elif a and question is not None and answer is None: answer = [a.group(2)]
+        elif answer is not None: answer.append(text)
+        elif question is not None: question += " " + text
+        last = text
+    flush()
+
+def passages(source, section, title, paragraphs):
+    """Cuts the paragraphs under one heading into passages of readable length."""
+    part = []
+    for paragraph in paragraphs + [None]:
+        if paragraph is None or (part and sum(map(len, part)) + len(paragraph) > PASSAGE):
+            body = "\n\n".join(part).strip()
+            if len(body) > 120: items.append((source, section, title or section, body))
+            part = []
+        if paragraph: part.append(paragraph)
+
+def parse_kuwait(path, source):
+    lines = [l.strip() for l in open(path, encoding="utf-8-sig").read().split("\n")]
+    term, title, paragraphs, footnotes, started = "مقدمة", "", [], False, False
+    def cut(new_title):
+        nonlocal title, paragraphs
+        passages(source, term, title, paragraphs); title, paragraphs = new_title, []
+    for at, text in enumerate(lines):
+        if PAGE.match(text):
+            footnotes = False; started = started or "صفحة 5 " in text
+            continue
+        if re.match(r"^تراجم الفقهاء", text) and at > 9000: break
+        if re.fullmatch(r"[ـ_\-]{5,}", text): footnotes = True
+        if footnotes or not started or not text or text == "[صفحة بلا نص]" or "|" in text: continue
+        text = re.sub(r"\s*\(\s*[٠-٩]{1,2}\s*\)", "", text)
+        ahead = [l for l in lines[at + 1:at + 8] if l][:3]
+        if len(text) <= 25 and re.fullmatch(r"[\u0621-\u064A\u064B-\u0652 ]+", text) and any(l.startswith("التعريف") for l in ahead):
+            cut(""); term = text
+        elif len(text) <= 70 and text.endswith(":") and not re.match(r"^[٠-٩\d]", text):
+            head = text.strip(" :")
+            cut(f"{term} — {head}" if term != "مقدمة" else head)
+        elif paragraphs and not re.search(r"[.:؟!»)]$", paragraphs[-1]): paragraphs[-1] += " " + text
+        else: paragraphs.append(text)
+    cut("")
+
+def better_numbers(pages, other):
+    """Takes the numbers of a line from the other reading of the book when the two lines are the same line."""
+    plain = lambda line: set(w for w in normalize(re.sub(r"[0-9٠-٩۰-۹]", " ", line)).split(" ") if len(w) > 2)
+    theirs = [(plain(l), [g.translate(INDIC) for g in re.findall(r"[0-9٠-٩۰-۹]+", l)]) for l in other.split("\n") if l.strip()]
+    group = re.compile(r"[\u200e\u200f]*[0-9٠-٩/“”\"؟]*[0-9٠-٩][0-9٠-٩/“”\"؟]*[\u200e\u200f]*")
+    at = 0
+    for page in pages:
+        for i, line in enumerate(page):
+            mine = plain(line)
+            if len(mine) < 4: continue
+            best, where = 0.0, -1
+            for j in range(max(0, at - 5), min(len(theirs), at + 120)):
+                words = theirs[j][0]
+                score = len(mine & words) / max(1, len(mine | words))
+                if score > best: best, where = score, j
+            if best < 0.5: continue
+            at = where + 1
+            found, numbers = group.findall(line), theirs[where][1]
+            if found and len(found) == len(numbers) and all(1 <= len(n) <= 4 and not (len(n) > 1 and n[0] == "٠") for n in numbers):
+                fresh = iter(numbers)
+                page[i] = group.sub(lambda m: next(fresh), line)
+    return pages
+
+def parse_history(path, digits_path, source):
+    clean = lambda l: re.sub(r"\s+", " ", re.sub(r"[\u200e\u200f_*\"“”|A-Za-z]", " ", l)).replace("»", "،").strip()
+    pages = [[l for l in page.split("\n") if l.strip()] for page in open(path, encoding="utf-8").read().split("\f")]
+    pages = better_numbers(pages, open(digits_path, encoding="utf-8").read())
+    section, title, paragraphs = "", "", []
+    for number, page in enumerate(pages):
+        if number < 12 or not page: continue
+        header = re.sub(r"[^\u0621-\u064A ]", " ", page[0]).strip()
+        header = " ".join(header.split())
+        if header.startswith("الفهرس") and number > 900: break
+        body = page[1:] if len(header) < 45 else page
+        if len(header) < 45 and len(header) > 5 and "الموسوعة" not in header and header != section:
+            passages(source, section, title, paragraphs); section, title, paragraphs = header, "", []
+        for i, raw in enumerate(body):
+            text = clean(raw).translate(INDIC)
+            if len(re.findall(r"[\u0621-\u064A]", text)) < max(3, len(text) * 0.6): continue
+            ended = not paragraphs or re.search(r"[.!؟:]$", paragraphs[-1])
+            if ended and len(text) <= 48 and 2 <= len(text.split()) <= 8 and not re.search(r"[.،؛!؟]$", text) and i + 1 < len(body):
+                passages(source, section, title, paragraphs); title, paragraphs = text.strip(" :"), []
+            elif ended: paragraphs.append(text)
+            else: paragraphs[-1] += " " + text
+    passages(source, section, title, paragraphs)
+
+# ---- quoted verses: a machine-read verse is replaced by the Quran's own text ----
+def skeleton(word): return re.sub("[اوي]", "", normalize(word))
+VERSES, WHERE = [], collections.defaultdict(set)
+SURAH_NAMES = [MARKS.sub("", s["name"]).replace("سورة ", "").replace("ٱ", "ا") for s in json.load(open("public/data/quran/surahs.json", encoding="utf-8"))["data"]]
+for surah in range(1, 115):
+    for ayah in json.load(open(f"public/data/quran/quran-uthmani/{surah}.json", encoding="utf-8"))["data"]["ayahs"]:
+        text = ayah["text"]
+        if ayah["numberInSurah"] == 1 and surah not in (1, 9): text = text.replace("بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ ", "", 1)
+        tokens = text.split(" ")
+        VERSES.append((surah, ayah["numberInSurah"], tokens, [skeleton(t) for t in tokens]))
+        for word in set(VERSES[-1][3]):
+            if len(word) > 1: WHERE[word].add(len(VERSES) - 1)
+
+def find_verse(span):
+    import math
+    words = [w for w in (skeleton(t) for t in span.split()) if len(w) > 1]
+    if len(words) < 3: return None
+    votes = collections.Counter()
+    for word in set(words):
+        hits = WHERE.get(word, ())
+        for v in hits: votes[v] += math.log(len(VERSES) / len(hits))
+    if not votes: return None
+    first = last = votes.most_common(1)[0][0]
+    covered = lambda a, b: set(w for v in range(a, b + 1) for w in VERSES[v][3])
+    missing = lambda a, b: [w for w in words if w not in covered(a, b)]
+    for _ in range(6):
+        left = missing(first, last)
+        if not left: break
+        grown = False
+        for a, b in ((first, last + 1), (first - 1, last)):
+            if 0 <= a and b < len(VERSES) and VERSES[a][0] == VERSES[b][0] and len(left) - len(missing(a, b)) >= min(2, len(left)):
+                first, last, grown = a, b, True; break
+        if not grown: break
+    if 1 - len(missing(first, last)) / len(words) < 0.6: return None
+    tokens = [t for v in range(first, last + 1) for t in VERSES[v][2]]
+    bones = [b for v in range(first, last + 1) for b in VERSES[v][3]]
+    start = next((i for i, b in enumerate(bones) if b in words[:3]), 0)
+    end = next((i for i in range(len(bones) - 1, -1, -1) if bones[i] in words[-3:]), len(bones) - 1)
+    if not 0.6 * len(words) <= end - start + 1 <= 1.6 * len(words) + 2: start, end = 0, len(tokens) - 1
+    ayahs = str(VERSES[first][1]) if first == last else f"{VERSES[first][1]}-{VERSES[last][1]}"
+    return " ".join(tokens[start:end + 1]), f"[{SURAH_NAMES[VERSES[first][0] - 1]}: {ayahs}]"
+
+QUOTE = re.compile(r"([«﴿])([^«»﴿﴾\n]{8,900})([»﴾])(\s*[\[(])?")
+def repair_verses(text):
+    def fix(m):
+        span = m.group(2)
+        marks, letters = len(MARKS.findall(span)), len(re.findall(r"[\u0621-\u064A]", span))
+        if m.group(1) == "«" and marks < 0.3 * max(1, letters): return m.group(0)
+        found = find_verse(span)
+        if not found: return m.group(1) + MARKS.sub("", span) + m.group(3) + (m.group(4) or "")
+        return f"﴿{found[0]}﴾" + (m.group(4) if m.group(4) else f" {found[1]}")
+    return QUOTE.sub(fix, text)
+
+def keywords(entries, most=40):
+    """The telling words of each prose passage, so a question finds it by more than its heading."""
+    import math
+    bags = {i: collections.Counter(w for w in normalize(a).split(" ") if len(w) > 2 and not re.search(r"\d", w)) for i, (s, _, _, a) in enumerate(entries) if s in PROSE}
+    spread = collections.Counter(w for bag in bags.values() for w in bag)
+    out = []
+    for i in range(len(entries)):
+        bag = bags.get(i)
+        if not bag: out.append(""); continue
+        ranked = sorted((w for w in bag if spread[w] > 1 and spread[w] < 0.08 * len(bags)), key=lambda w: -bag[w] * math.log(len(bags) / spread[w]))
+        out.append(" ".join(ranked[:most]))
+    return out
 
 # ---- read everything ----
 for path in sorted(glob.glob(f"{SRC}/quran/*.txt"), key=lambda p: (len(p), p)):
@@ -201,16 +543,16 @@ for path in sorted(glob.glob(f"{SRC}/quran/*.txt"), key=lambda p: (len(p), p)):
     else: parse_bank(path, 2 if "الفقه والشريعة" in head else 0)
 for part, path in enumerate(sorted(glob.glob(f"{SRC}/fiqh/0?.txt")), 1):
     parse_salman(path, 3, ["الأول", "الثاني", "الثالث", "الرابع", "الخامس", "السادس", "السابع"][part - 1])
-vocabulary = collections.Counter()
-for _, section, q, a in items:
-    vocabulary.update(normalize(f"{q} {a}").split(" "))
-if os.path.exists(f"{SRC}/fiqh/shamila.txt"): parse_table(f"{SRC}/fiqh/shamila.txt", 2, vocabulary)
+parse_contest(f"{SRC}/books/ten.txt", 4)
+parse_kuwait(f"{SRC}/books/kuwait.txt", 5)
+parse_history(f"{SRC}/books/history.txt", f"{SRC}/books/history-digits.txt", 6)
+items = [(source, section, repair_verses(q), repair_verses(a)) if source > 3 else (source, section, q, a) for source, section, q, a in items]
 
 # ---- one entry per question ----
 seen, unique = set(), []
 for source, section, q, a in items:
     key = (source if source != 1 else -1, normalize(q))
-    if len(normalize(q)) < 3 or key in seen: continue
+    if len(normalize(q)) < 3 or (key in seen and source not in PROSE): continue
     seen.add(key); unique.append((source, section, q, a))
 unique.sort(key=lambda item: item[0])
 
@@ -227,6 +569,6 @@ for source, section, q, a in unique:
     chunk.append(a); size += weight
 if chunk:
     json.dump(chunk, open(f"{OUT}/a-{chunks}.json", "w", encoding="utf-8"), ensure_ascii=False, separators=(",", ":")); chunks += 1
-json.dump({"s": [title for _, title in SOURCES], "t": sections, "q": questions, "m": meta},
+json.dump({"s": [title for _, title in SOURCES], "f": FIQH, "t": sections, "q": questions, "k": keywords([item for item in unique]), "m": meta},
           open(f"{OUT}/index.json", "w", encoding="utf-8"), ensure_ascii=False, separators=(",", ":"))
 print(len(unique), "questions;", chunks, "answer files;", collections.Counter(item[0] for item in unique))

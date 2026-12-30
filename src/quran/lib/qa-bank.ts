@@ -8,14 +8,13 @@ import { buildQueryTerms, normalizeArabic, pickExcerpts, stem, wordsOf, type Cor
 import { isSpokenWord, understandQuestion, type QuestionKind } from "./illuminated-question";
 import { TOPICS } from "./illuminated-topics";
 
-type BankFile = { s: string[]; t: string[]; q: string[]; m: [number, number, number, number][] };
-export type BankEntry = { id: number; question: string; source: string; sourceIndex: number; section: string; file: number; at: number; words: string; ownWords?: string[][] };
+/** `f`: the sources that give rulings. `k`: the telling words of a prose passage, found beside its heading. */
+type BankFile = { s: string[]; f?: number[]; t: string[]; q: string[]; k?: string[]; m: [number, number, number, number][] };
+export type BankEntry = { id: number; question: string; source: string; sourceIndex: number; fiqh: boolean; section: string; file: number; at: number; words: string; ownWords?: string[][] };
 export type Bank = { entries: BankEntry[]; vocabulary: Map<string, number>; stems: Set<string> };
 /** `direct`: the stored question asks the same thing. Otherwise it only covers the subject. */
 export type BankMatch = { entry: BankEntry; forward: number; reverse: number; direct: boolean };
 
-/** Sources from this number on are fiqh books. */
-const FIRST_FIQH_SOURCE = 2;
 
 export function readBank(file: BankFile): Bank {
   const vocabulary = new Map<string, number>();
@@ -27,12 +26,13 @@ export function readBank(file: BankFile): Bank {
       stems.add(stem(word));
     }
   };
+  const fiqh = new Set(file.f ?? [2, 3]);
   const entries = file.q.map((question, id): BankEntry => {
     const [sourceIndex = 0, sectionIndex = 0, chunk = 0, at = 0] = file.m[id] ?? [];
     const section = file.t[sectionIndex] ?? "";
     const norm = normalizeArabic(question);
     count(norm);
-    return { id, question, source: file.s[sourceIndex] ?? "", sourceIndex, section, file: chunk, at, words: wordsOf(normalizeArabic(`${question} ${section}`)) };
+    return { id, question, source: file.s[sourceIndex] ?? "", sourceIndex, fiqh: fiqh.has(sourceIndex), section, file: chunk, at, words: wordsOf(normalizeArabic(`${question} ${section} ${file.k?.[id] ?? ""}`)) };
   });
   for (const section of file.t) count(normalizeArabic(section));
   // The subject list is trusted vocabulary too.
@@ -94,7 +94,7 @@ export function matchBank(question: string, entries: BankEntry[], limit = 3, kin
     const reverse = share(entry.ownWords, asked);
     const direct = (forward === 1 && reverse >= 0.5) || (groups.length >= 3 && reverse >= 0.6);
     // A long fiqh question that mentions the words of a history question is not about it.
-    const related = forward === 1 && groups.length >= 2 && (entry.sourceIndex < FIRST_FIQH_SOURCE || kind !== "story");
+    const related = forward === 1 && groups.length >= 2 && (!entry.fiqh || kind !== "story");
     if (direct || related) found.push({ entry, forward, reverse, direct });
   }
   found.sort((a, b) => Number(b.direct) - Number(a.direct) || b.forward + b.reverse - (a.forward + a.reverse) || a.entry.question.length - b.entry.question.length);
